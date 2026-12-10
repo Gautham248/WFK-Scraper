@@ -27,9 +27,11 @@ python examples/hacker_news.py
 python scrape_stores.py https://rforrabbit.com/pages/affiliate-program https://zoey.in/pages/collab \
   https://masilo.in/pages/masilo-brand-ambassador https://share.google/fQVGSwxja6xvZAvlr https://share.google/9T1CyzGcayRmYo45x
 ```
-Any page on a store works. Redirects (share.google) are followed. For **Shopify** stores the full catalog
+Any page on a store works. Redirects (share.google) are followed. A **product URL**
+(`/products/<handle>`, also under `/collections/...`) returns just that product, with every variant's price and
+stock even when the page only shows one; add `--catalog` to pull the whole store instead. Any other page pulls the full catalog. For **Shopify** stores the full catalog
 comes from `/products.json`: name, full description, every variant's price / compare-at price / stock / SKU,
-images, tags, with no LLM and no DOM. Other sites fall back to LLM extraction. Output: `products.csv` + `products.json`.
+images, tags, with no LLM and no DOM. Other sites use embedded schema.org product data (JSON-LD) when present, else LLM extraction. Output: `products.csv` + `products.json`.
 
 ## How it avoids depending on the DOM
 | Step | What happens |

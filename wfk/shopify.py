@@ -103,6 +103,57 @@ def normalize(raw: dict, base: str, store: str, cur: str | None) -> Product:
     )
 
 
+def product_handle(url: str) -> str | None:
+    """'/collections/x/products/my-bag' -> 'my-bag'; None if not a product URL."""
+    m = re.search(r"/products/([^/?#.]+)", urlparse(url).path)
+    return m.group(1) if m else None
+
+
+def _cents(x) -> str | None:
+    return None if x in (None, "") else f"{int(x) / 100:.2f}"
+
+
+def js_to_raw(j: dict) -> dict:
+    """Convert Shopify's /products/<handle>.js shape (prices in paise/cents,
+    includes per-variant availability) into the /products.json shape."""
+    return {
+        "title": j.get("title", ""),
+        "handle": j.get("handle", ""),
+        "body_html": j.get("description"),
+        "vendor": j.get("vendor"),
+        "product_type": j.get("type"),
+        "tags": j.get("tags") or [],
+        "variants": [
+            {"title": v.get("title"), "price": _cents(v.get("price")),
+             "compare_at_price": _cents(v.get("compare_at_price")),
+             "available": v.get("available"), "sku": v.get("sku")}
+            for v in j.get("variants", [])
+        ],
+        "images": [{"src": ("https:" + s if s.startswith("//") else s)}
+                   for s in j.get("images", []) if isinstance(s, str)],
+    }
+
+
+async def fetch_product(session: Session, product_url: str) -> Product:
+    """Fetch one product, including variants the page doesn't display prices for."""
+    u = urlparse(product_url)
+    base = f"{u.scheme}://{u.netloc}"
+    handle = product_handle(product_url)
+    if not handle:
+        raise ValueError(f"not a product URL: {product_url}")
+    cur = await currency(session)
+    await session.pacer.wait(u.netloc)
+    r = await session.context.request.get(f"{base}/products/{handle}.js", timeout=30_000)
+    if r.ok:
+        raw = js_to_raw(await r.json())
+    else:  # some stores disable .js; .json lacks per-variant availability
+        r = await session.context.request.get(f"{base}/products/{handle}.json", timeout=30_000)
+        if not r.ok:
+            raise RuntimeError(f"{u.netloc}: product JSON returned {r.status}")
+        raw = (await r.json())["product"]
+    return normalize(raw, base, u.netloc.removeprefix("www."), cur)
+
+
 async def fetch_catalog(session: Session, store_url: str, *, max_pages: int = 40) -> list[Product]:
     """Fetch every product from a Shopify store, politely paginated."""
     u = urlparse(store_url)
