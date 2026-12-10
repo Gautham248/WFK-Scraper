@@ -8,8 +8,10 @@ scraper unblocked in the long run.
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import time
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -41,11 +43,16 @@ class DomainPacer:
     jitter: float = 1.5
     _last: dict[str, float] = field(default_factory=dict)
     _cooldown_until: dict[str, float] = field(default_factory=dict)
+    _domain_delay: dict[str, float] = field(default_factory=dict)  # e.g. robots.txt Crawl-delay
+
+    def set_delay(self, domain: str, seconds: float) -> None:
+        self._domain_delay[domain] = max(seconds, self.min_delay)
 
     async def wait(self, domain: str) -> None:
         now = time.monotonic()
+        gap = self._domain_delay.get(domain, self.min_delay)
         ready = max(
-            self._last.get(domain, 0) + self.min_delay + random.uniform(0, self.jitter),
+            self._last.get(domain, 0) + gap + random.uniform(0, self.jitter),
             self._cooldown_until.get(domain, 0),
         )
         if ready > now:
@@ -54,6 +61,21 @@ class DomainPacer:
 
     def cool_down(self, domain: str, seconds: float) -> None:
         self._cooldown_until[domain] = time.monotonic() + seconds
+
+
+def retry_after_seconds(value: str | None, cap: float = 3600) -> float | None:
+    """Parse a Retry-After header (seconds, or an HTTP date). None if absent/unparseable."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        secs = float(value)
+    except ValueError:
+        try:
+            secs = parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return min(max(secs, 0.0), cap)
 
 
 async def detect_block(page: Page, resp: Response | None) -> str | None:
@@ -95,12 +117,13 @@ class Session:
         proxy: dict | None = None,          # {"server": "http://host:port", "username":..., "password":...}
         cdp_url: str | None = None,         # connect to a remote browser (your pool, Browserbase, etc.)
         chrome_path: str | None = "/usr/bin/google-chrome",
-        locale: str = "en-US",
-        timezone_id: str = "America/New_York",
+        locale: str = "en-IN",                # match where you browse from (India)
+        timezone_id: str = "Asia/Kolkata",
         min_delay: float = 2.0,
         respect_robots: bool = True,
         human_in_loop: bool = False,        # on a challenge, wait for a human to clear it (headful)
         retries: int = 3,
+        max_retry_after: float = 900,      # if a site asks us to wait longer than this, give up on it
         user_agent_suffix: str | None = None,  # e.g. "WFKBot/0.1 (+mailto:you@example.com)" to identify yourself
     ):
         self.profile_dir = Path(profiles_dir) / profile
@@ -113,6 +136,7 @@ class Session:
         self.respect_robots = respect_robots
         self.human_in_loop = human_in_loop
         self.retries = retries
+        self.max_retry_after = max_retry_after
         self.user_agent_suffix = user_agent_suffix
         self._robots: dict[str, RobotFileParser | None] = {}
         self.page: Page | None = None
@@ -166,6 +190,9 @@ class Session:
                 if r.ok:
                     rp = RobotFileParser()
                     rp.parse((await r.text()).splitlines())
+                    delay = rp.crawl_delay("*")
+                    if delay:
+                        self.pacer.set_delay(u.netloc, float(delay))
             except Exception:
                 pass
             self._robots[base] = rp
@@ -191,10 +218,50 @@ class Session:
                 if await self._wait_until_clear(300):
                     return self.page
             backoff = 10 * (2 ** attempt) + random.uniform(0, 5)
+            asked = retry_after_seconds(resp.headers.get("retry-after") if resp else None)
+            if asked is not None:
+                if asked > self.max_retry_after:
+                    self.pacer.cool_down(domain, asked)
+                    raise BlockedError(f"{url}: {reason}; site asked us to wait {asked:.0f}s")
+                backoff = max(backoff, asked)  # never come back sooner than the site asked
             print(f"[wfk] {domain}: {reason}; backing off {backoff:.0f}s (attempt {attempt + 1}/{self.retries})")
             self.pacer.cool_down(domain, backoff)
         self.pacer.cool_down(domain, 600)
         raise BlockedError(f"{url}: {last_reason}")
+
+    async def fetch_json(self, url: str, *, timeout_ms: int = 30_000) -> tuple[int, dict | None, str | None]:
+        """GET a JSON URL from inside the open page, so it goes through the same Chrome,
+        cookies, headers and Referer as a normal visit. Falls back to Playwright's
+        request client for cross-origin URLs. Returns (status, json or None, retry_after)."""
+        domain = urlparse(url).netloc
+        await self.pacer.wait(domain)
+        same_origin = urlparse(self.page.url).netloc == domain
+        if same_origin:
+            try:
+                res = await self.page.evaluate(
+                    """async ([url, ms]) => {
+                        const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+                        try {
+                          const r = await fetch(url, {credentials: 'same-origin', signal: ctl.signal,
+                                                      headers: {Accept: 'application/json'}});
+                          return {status: r.status, retryAfter: r.headers.get('retry-after'),
+                                  body: r.ok ? await r.text() : null};
+                        } finally { clearTimeout(t); }
+                    }""",
+                    [url, timeout_ms],
+                )
+                data = json.loads(res["body"]) if res["body"] else None
+                return res["status"], data, res["retryAfter"]
+            except Exception:
+                pass  # page navigated away, CSP, bad JSON... use the request client
+        r = await self.context.request.get(url, timeout=timeout_ms, headers={"Referer": self.page.url})
+        data = None
+        if r.ok:
+            try:
+                data = await r.json()
+            except Exception:
+                data = None
+        return r.status, data, r.headers.get("retry-after")
 
     async def _wait_until_clear(self, timeout: float) -> bool:
         end = time.monotonic() + timeout

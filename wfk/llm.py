@@ -12,7 +12,11 @@ class LLM(Protocol):
 class ClaudeLLM:
     def __init__(self, model: str | None = None, api_key: str | None = None, max_tokens: int = 4096):
         import anthropic
-        self.client = anthropic.Anthropic(api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
+        key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+        if not key:
+            raise RuntimeError("ANTHROPIC_API_KEY is not set: needed for extract/observe/act/execute "
+                               "(the Shopify and schema.org routes in scrape_stores.py don't need it)")
+        self.client = anthropic.Anthropic(api_key=key)
         self.model = model or os.environ.get("WFK_MODEL", "claude-sonnet-5-5")
         self.max_tokens = max_tokens
 

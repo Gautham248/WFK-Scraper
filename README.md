@@ -17,10 +17,15 @@ async with Session("hn") as s:                 # persistent profile: cookies/log
 ```bash
 pip install -r requirements.txt
 playwright install chromium        # or use installed Chrome (default path /usr/bin/google-chrome)
-export ANTHROPIC_API_KEY=...       # optional: WFK_MODEL=claude-haiku-5-5 for cheaper runs
+export ANTHROPIC_API_KEY=...       # only for AI features (see below); WFK_MODEL=claude-haiku-5-5 is cheaper
 python tests/test_offline.py       # no network/API needed
 python examples/hacker_news.py
 ```
+
+## Do I need an API key?
+Not for Shopify stores or sites with schema.org product data: `scrape_stores.py` reads those directly.
+You need `ANTHROPIC_API_KEY` for the AI parts: `extract` / `observe` / `act` / `execute`, the examples, and
+`scrape_stores.py` on sites that publish no structured data (it tells you when).
 
 ## Scrape whole store catalogs
 ```bash
@@ -50,6 +55,13 @@ actions still work with zero LLM calls.
 - **Per-domain pacing** with jitter, plus a cooldown when a domain pushes back.
 - **Block detection** (403/429/503, Cloudflare/CAPTCHA pages). It backs off exponentially, or with
   `human_in_loop=True, headless=False` it pauses so you can clear the challenge yourself.
+- **Retry-After** is honoured: after a 429/503 it never retries sooner than the site asked, and gives up on a
+  site that asks for more than `max_retry_after` (15 min by default).
+- **Crawl-delay** in robots.txt sets that site's minimum gap between requests.
+- **Consistent browser**: defaults to `en-IN` / `Asia/Kolkata` to match where you browse from (change via
+  `Session(locale=..., timezone_id=...)`). Store JSON is fetched from inside the open page, so it carries the same
+  cookies, headers and Referer as the page visit.
+- **Honeypots skipped**: links pushed off-page, transparent, or `aria-hidden` are never listed, read or clicked.
 - **robots.txt** is respected by default (`respect_robots=False` to override for sites you're allowed to crawl).
 - **Proxies**: `Session(proxy={"server": ...})`, sticky per profile.
 - **Remote browsers**: `Session(cdp_url="wss://...")` connects to any CDP endpoint (your own fleet or Browserbase).

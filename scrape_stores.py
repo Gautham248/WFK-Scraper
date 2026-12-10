@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import csv
 import json
+import os
 from urllib.parse import urlparse
 
 from pydantic import BaseModel
@@ -112,6 +113,8 @@ async def scrape_one(s: Session, url: str, catalog: bool = False) -> list[Produc
         print(f"[{host}] schema.org product data (JSON-LD)")
         return found
 
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise RuntimeError("no structured product data on this site; set ANTHROPIC_API_KEY to use AI extraction")
     print(f"[{host}] using LLM extraction")
     sc = Scraper(s)
     if not handle:  # a non-product page: go look for a listing

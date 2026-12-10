@@ -10,6 +10,14 @@ from playwright.async_api import Page
 
 _ELEMENTS_JS = r"""
 (maxEls) => {
+  const trap = (el, r, st) => {
+    const sx = window.scrollX, sy = window.scrollY, W = document.documentElement.scrollWidth;
+    if (r.right + sx <= 0 || r.bottom + sy <= 0 || r.left + sx >= W) return true;   // pushed off the page
+    if (Number(st.opacity) === 0 || el.closest('[aria-hidden="true"]')) return true;
+    for (let a = el.parentElement; a && a !== document.body; a = a.parentElement)
+      if (Number(getComputedStyle(a).opacity) === 0) return true;
+    return false;
+  };
   document.querySelectorAll('[data-wfk-id]').forEach(e => e.removeAttribute('data-wfk-id'));
   const sel = 'a[href],button,input:not([type=hidden]),select,textarea,summary,' +
     '[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio],' +
@@ -23,6 +31,7 @@ _ELEMENTS_JS = r"""
   for (const el of document.querySelectorAll(sel)) {
     const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
     if (r.width < 2 || r.height < 2 || st.visibility === 'hidden' || st.display === 'none' || el.disabled) continue;
+    if (trap(el, r, st)) continue;  // honeypot: a link no human could see
     const id = String(i++);
     el.setAttribute('data-wfk-id', id);
     out.push({
@@ -44,6 +53,14 @@ _ELEMENTS_JS = r"""
 
 _TEXT_JS = r"""
 () => {
+  const trap = (el, r, st) => {
+    const sx = window.scrollX, sy = window.scrollY, W = document.documentElement.scrollWidth;
+    if (r.right + sx <= 0 || r.bottom + sy <= 0 || r.left + sx >= W) return true;   // pushed off the page
+    if (Number(st.opacity) === 0 || el.closest('[aria-hidden="true"]')) return true;
+    for (let a = el.parentElement; a && a !== document.body; a = a.parentElement)
+      if (Number(getComputedStyle(a).opacity) === 0) return true;
+    return false;
+  };
   const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','TEMPLATE','IFRAME']);
   const block = /^(P|DIV|LI|TR|H[1-6]|SECTION|ARTICLE|HEADER|FOOTER|UL|OL|TABLE|BR|DT|DD|PRE|BLOCKQUOTE)$/;
   let out = [];
@@ -52,6 +69,7 @@ _TEXT_JS = r"""
     if (n.nodeType !== 1 || skip.has(n.tagName)) return;
     const st = getComputedStyle(n); if (st.display === 'none' || st.visibility === 'hidden') return;
     if (n.tagName === 'A' && n.getAttribute('href')) {
+      if (trap(n, n.getBoundingClientRect(), st)) return;  // honeypot link
       const t = n.innerText.replace(/\s+/g, ' ').trim();
       if (t) { out.push(`[${t}](${n.href})`); return; }
     }

@@ -134,6 +134,23 @@ def js_to_raw(j: dict) -> dict:
     }
 
 
+async def _get_json(session: Session, url: str) -> tuple[int, dict | None]:
+    """Fetch JSON through the browser; on 429/503 wait as long as the site asks (once)."""
+    from .session import retry_after_seconds
+    domain = urlparse(url).netloc
+    for attempt in range(2):
+        status, data, retry_after = await session.fetch_json(url)
+        if status not in (429, 503):
+            return status, data
+        asked = retry_after_seconds(retry_after)
+        wait = asked if asked is not None else 30.0
+        if attempt == 1 or wait > session.max_retry_after:
+            break
+        print(f"[wfk] {domain}: http {status}; waiting {wait:.0f}s as asked, then retrying once")
+        session.pacer.cool_down(domain, wait)
+    raise RuntimeError(f"{domain}: {url} returned {status}")
+
+
 async def fetch_product(session: Session, product_url: str) -> Product:
     """Fetch one product, including variants the page doesn't display prices for."""
     u = urlparse(product_url)
@@ -142,15 +159,14 @@ async def fetch_product(session: Session, product_url: str) -> Product:
     if not handle:
         raise ValueError(f"not a product URL: {product_url}")
     cur = await currency(session)
-    await session.pacer.wait(u.netloc)
-    r = await session.context.request.get(f"{base}/products/{handle}.js", timeout=30_000)
-    if r.ok:
-        raw = js_to_raw(await r.json())
+    status, data = await _get_json(session, f"{base}/products/{handle}.js")
+    if status == 200 and data:
+        raw = js_to_raw(data)
     else:  # some stores disable .js; .json lacks per-variant availability
-        r = await session.context.request.get(f"{base}/products/{handle}.json", timeout=30_000)
-        if not r.ok:
-            raise RuntimeError(f"{u.netloc}: product JSON returned {r.status}")
-        raw = (await r.json())["product"]
+        status, data = await _get_json(session, f"{base}/products/{handle}.json")
+        if status != 200 or not data:
+            raise RuntimeError(f"{u.netloc}: product JSON returned {status}")
+        raw = data["product"]
     return normalize(raw, base, u.netloc.removeprefix("www."), cur)
 
 
@@ -162,13 +178,12 @@ async def fetch_catalog(session: Session, store_url: str, *, max_pages: int = 40
     cur = await currency(session)
     out: list[Product] = []
     for page in range(1, max_pages + 1):
-        await session.pacer.wait(u.netloc)
-        r = await session.context.request.get(f"{base}/products.json?limit=250&page={page}", timeout=30_000)
-        if r.status in (403, 429, 503):
-            raise RuntimeError(f"{store}: products.json returned {r.status}")
-        if not r.ok:
+        status, data = await _get_json(session, f"{base}/products.json?limit=250&page={page}")
+        if status == 403:
+            raise RuntimeError(f"{store}: products.json returned 403")
+        if status != 200 or not data:
             break
-        items = (await r.json()).get("products", [])
+        items = data.get("products", [])
         if not items:
             break
         out.extend(normalize(p, base, store, cur) for p in items)
